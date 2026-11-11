@@ -263,6 +263,21 @@ test('large repair previews render 100 rows per page and retain explicit selecti
   assert.equal((text.match(/₂/g)||[]).length,248);
 });
 
+test('highlight citations retain document language formatting and use auxiliary values only for gaps',async()=>{
+  const {plugin}=await fixture('正文');
+  const raw='[@english]', gap='[@captionOnly]';
+  plugin.app.plugins.plugins['obsidian-pandoc-reference-list']={bibManager:{
+    getCacheForPath:()=>({citations:[{data:[{val:raw}],val:'(Danabalan D et al., 2022)',citations:[{id:'english'}]}]})
+  }};
+  plugin.citations.scopedMaps.set('note.md',new Map([
+    [raw,{value:'(Danabalan D等, 2022)',keys:['english']}],
+    [gap,{value:'(Caption author, 2022)',keys:['captionOnly']}]
+  ]));
+  const result=plugin.citations.map('note.md');
+  assert.equal(result.get(raw).value,'(Danabalan D et al., 2022)');
+  assert.equal(result.get(gap).value,'(Caption author, 2022)');
+});
+
 test('citation path bridge survives reference plugin reload and restores previous managers', async()=>{
   const {plugin}=await fixture('正文');
   const original=function(settings){return settings;};
@@ -567,6 +582,19 @@ test('English caption blocks use the chosen Latin font and support both number-o
   assert.equal(tags(caption,'SUB'),1);
 });
 
+test('English captions preserve colour highlights and nested cross references and subscripts',async()=>{
+  const text='![中文](a.png){#fig:a}\n\n::: {custom-style="Figure Caption EN"}\nFig. [-@fig:a] <span style="background-color: #e0e7ff;">Comparison CO<sub>2</sub> [-@fig:a]</span> end\n:::';
+  const {ranges,view}=await fixture(text);
+  const dom=ranges.find(r=>r.widget?.figure?.captionDiv).widget.toDOM(view);
+  const caption=dom.children.find(c=>c.className==='pcp-caption');
+  const highlight=caption.children.find(c=>c.style?.backgroundColor==='#e0e7ff');
+  assert(highlight);
+  assert.equal(tags(highlight,'SUB'),1);
+  assert(highlight.children.some(c=>c.className==='pcp-reference' && c.textContent==='1'));
+  assert(!JSON.stringify(caption.children,(k,v)=>k==='ownerDocument'?undefined:v).includes('<span'));
+  assert(caption.children.some(c=>c.text===' end'));
+});
+
 test('unresolved number-only widget displays the exact original source',async()=>{
   const {ranges,view}=await fixture('See -@fig:missing and [-@tbl:missing].');
   const refs=ranges.filter(r=>r.widget?.reference);
@@ -610,4 +638,35 @@ test('unmatched English table caption stays at its source position',async()=>{
  const {ranges}=await fixture(text);
  assert(!ranges.some(r=>r.widget?.constructor.name==='TableTitleGroupWidget'));
  assert(ranges.some(r=>r.from===text.indexOf(':::') && r.widget));
+});
+
+
+test('inline HTML starts keep prose justification and paragraph indentation', async () => {
+ for (const start of ['<sup>3</sup>He/<sup>4</sup>He', '<sub>2</sub>', '<span class="term">He</span>', '<SUP>4</SUP>He']) {
+  const {ranges}=await fixture(start+' prose.\nContinuation.',{settings:{indentParagraphs:true}});
+  assert.deepEqual(indentOffsets(ranges),[0]);
+  assert.equal(ranges.filter(r=>r.class==='pcp-prose-line').length,2);
+ }
+ for (const text of ['<div>block</div>','<table><tr></tr></table>','<!-- comment -->']) {
+  const {ranges}=await fixture(text,{settings:{indentParagraphs:true}});
+  assert.deepEqual(indentOffsets(ranges),[]);
+  assert.equal(ranges.filter(r=>r.class==='pcp-prose-line').length,0);
+ }
+});
+
+
+test('HTML colour highlights own nested references without overlapping decorations',async()=>{
+ const text='$$\nx=1\n$$\n{#eq:test}\n\n<span style="background-color: #ffedd5;">Text @eq:test $x^2$ [@existing]</span>';
+ const {ranges}=await fixture(text);
+ const highlight=ranges.find(r=>r.widget?.constructor.name==='HtmlHighlightWidget');
+ assert(highlight);
+ assert.equal(highlight.widget.row.color,'#ffedd5');
+ assert.equal(highlight.widget.row.body,'Text @eq:test $x^2$ [@existing]');
+ assert(!ranges.some(r=>r.widget?.constructor.name==='ReferenceWidget' && r.from>=highlight.from && r.to<=highlight.to));
+ const selected=await fixture(text,{selection:{ranges:[{from:highlight.from+10,to:highlight.from+10}]}});
+ assert(!selected.ranges.some(r=>r.widget?.constructor.name==='HtmlHighlightWidget'));
+ for(const source of ['<span>ordinary</span>','\x60<span style="background-color: red;">code</span>\x60','<span style="background-color: url(x);">unsafe</span>']) {
+  const result=await fixture(source);
+  assert(!result.ranges.some(r=>r.widget?.constructor.name==='HtmlHighlightWidget'));
+ }
 });

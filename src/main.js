@@ -1,7 +1,7 @@
 'use strict';
 const {Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownView, EditorSuggest,
-  editorInfoField, editorLivePreviewField, sanitizeHTMLToDom, setIcon, renderMath, finishRenderMath, Platform, requestUrl} = require('obsidian');
-const {StateField, StateEffect, EditorState} = require('@codemirror/state');
+  editorInfoField, editorLivePreviewField, sanitizeHTMLToDom, MarkdownRenderer, Component, setIcon, renderMath, finishRenderMath, Platform, requestUrl} = require('obsidian');
+const {StateField, StateEffect, EditorState, Prec} = require('@codemirror/state');
 const {Decoration, EditorView, WidgetType} = require('@codemirror/view');
 const {scanDocument, imageInventory, citationMap, maskExamples, blankLineViolations, referenceItems, documentIssues, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
@@ -142,12 +142,13 @@ function numberedLabel(prefix, number) {
 }
 function appendRichText(parent, text, options = {}) {
   const doc = parent.ownerDocument, stack = [parent];
-  // Only a small, attribute-free inline whitelist is interpreted as HTML.
-  const tokens = text.split(/(<\/?(?:sub|sup|em|strong|i|b)>|==|\[@[^\]\r\n]+\]|\[-@(?:fig|tbl|eq):[\w:-]+\]|-?@(?:fig|tbl|eq):[\w:-]+)/gi);
+  // Interpret inline formatting and validated highlight colours; ignore other attributes.
+  const tokens = text.split(/(<span\b[^>\r\n]*>|<\/span>|<\/?(?:sub|sup|em|strong|i|b)>|==|\[@[^\]\r\n]+\]|\[-@(?:fig|tbl|eq):[\w:-]+\]|-?@(?:fig|tbl|eq):[\w:-]+)/gi);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     const open = /^<(sub|sup|em|strong|i|b)>$/i.exec(token);
-    const close = /^<\/(sub|sup|em|strong|i|b)>$/i.exec(token);
+    const close = /^<\/(sub|sup|em|strong|i|b|span)>$/i.exec(token);
+    const highlight = /^<span\b/i.test(token) ? htmlHighlights(token + '</span>')[0] : null;
     const ref = /^@(fig|tbl|eq):([\w:-]+)$/.exec(token);
     const bare = /^\[-@(fig|tbl|eq):([\w:-]+)\]$/.exec(token) || /^-@(fig|tbl|eq):([\w:-]+)$/.exec(token);
     const citation = options.citations?.get(token);
@@ -166,6 +167,9 @@ function appendRichText(parent, text, options = {}) {
       const span = doc.createElement('span'); span.className = 'pcp-citation';
       span.dataset.citekey = citation.keys.join('|'); span.dataset.source = options.sourcePath || '';
       span.append(sanitizeHTMLToDom(citation.value)); stack.at(-1).append(span);
+    } else if (highlight) {
+      const child = doc.createElement('span'); child.style.backgroundColor = highlight.color;
+      stack.at(-1).append(child); stack.push(child);
     } else if (open) {
       const child = doc.createElement(open[1].toLowerCase()); stack.at(-1).append(child); stack.push(child);
     } else if (close && stack.length > 1 && stack.at(-1).tagName.toLowerCase() === close[1].toLowerCase()) stack.pop();
@@ -178,7 +182,10 @@ class CitationBridge {
   manager() { return this.plugin.app.plugins?.plugins['obsidian-pandoc-reference-list']?.bibManager; }
   map(path) {
     const result = citationMap(this.manager()?.getCacheForPath?.(path));
-    for (const [raw, value] of this.scopedMaps.get(path) || []) result.set(raw, value);
+    // Preserve the reference plugin's document-formatted citations (including
+    // language-specific author terms); use the auxiliary engine only for gaps.
+    for (const [raw, value] of this.scopedMaps.get(path) || [])
+      if (!result.has(raw)) result.set(raw, value);
     return result;
   }
   ensure(file, text) {
@@ -400,6 +407,62 @@ class ReferenceWidget extends WidgetType {
   }
 }
 
+
+// HTML highlight wrappers suppress Obsidian's normal Markdown inline parsing.
+// Own only single-line, non-nested coloured spans; leave arbitrary HTML alone.
+function htmlHighlights(text) {
+  const masked = maskExamples(text), rows = [];
+  for (const m of masked.matchAll(/<span\b([^>\r\n]*)>((?:(?!<\/?span\b)[^\r\n])*?)<\/span>/gi)) {
+    const style = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[1]);
+    const color = /(?:^|;)\s*background-color\s*:\s*([^;]+)/i.exec(style?.[1] ?? style?.[2] ?? '')?.[1]?.trim();
+    if (!color || !/^(?:#[a-f0-9]{3,8}|[a-z]+|rgba?\([\d.,%\s]+\)|hsla?\([\d.,%\s]+\))$/i.test(color)) continue;
+    rows.push({from:m.index,to:m.index+m[0].length,body:text.slice(m.index+m[0].indexOf('>')+1,m.index+m[0].length-7),color});
+  }
+  return rows;
+}
+
+class HtmlHighlightWidget extends WidgetType {
+  constructor(plugin, row, file, options) { super(); Object.assign(this,{plugin,row,file,options}); }
+  eq(other) {
+    return other instanceof HtmlHighlightWidget && this.plugin===other.plugin && this.file.path===other.file.path &&
+      this.row.body===other.row.body && this.row.color===other.row.color &&
+      JSON.stringify(this.options,(_key,value)=>value instanceof Map?[...value]:value)===JSON.stringify(other.options,(_key,value)=>value instanceof Map?[...value]:value);
+  }
+  toDOM(view) {
+    const el=view.dom.ownerDocument.createElement('span');
+    el.className='pcp-html-highlight';el.style.backgroundColor=this.row.color;
+    const component=new Component();component.load();el._pcpComponent=component;
+    let revision=0;
+    const render=async()=>{
+      const current=++revision, host=el.ownerDocument.createElement('span');
+      try {
+        await MarkdownRenderer.render(this.plugin.app,this.row.body,host,this.file.path,component);
+        if(current!==revision || el._pcpDisposed)return;
+        const map=this.plugin.settings.citations?this.plugin.citations.map(this.file.path):new Map();
+        const nodes=[];
+        const visit=node=>{for(const child of Array.from(node.childNodes)) {
+          if(child.nodeType===3)nodes.push(child);
+          else if(child.nodeType===1 && !child.matches('code,pre,.math,.MathJax,mjx-container,a,.citation,.pandoc-citation'))visit(child);
+        }};visit(host);
+        for(const node of nodes) if(/@(?:fig|tbl|eq):|\[@/.test(node.textContent)) {
+          const replacement=el.ownerDocument.createElement('span');
+          appendRichText(replacement,node.textContent,{...this.options,citations:map,sourcePath:this.file.path});
+          node.replaceWith(...replacement.childNodes);
+        }
+        // Inline wrapper: remove Markdown's paragraph container without changing line layout.
+        for(const paragraph of Array.from(host.children)) if(paragraph.tagName==='P')paragraph.replaceWith(...paragraph.childNodes);
+        el.replaceChildren(...host.childNodes);view.requestMeasure();
+      } catch(error) { if(!el._pcpDisposed)el.textContent=this.row.body; }
+    };
+    const update=path=>{if(path===this.file.path)void render();};
+    this.plugin.citations.listeners.add(update);
+    el._pcpDispose=()=>{el._pcpDisposed=true;revision++;this.plugin.citations.listeners.delete(update);component.unload();};
+    el.textContent=this.row.body;void render();return el;
+  }
+  destroy(dom) { dom._pcpDispose?.(); }
+  ignoreEvent() { return false; }
+}
+
 class EqLabelWidget extends WidgetType {
   // Renders the {#eq:id} label line as a right-aligned "（式 N）", Word-style.
   constructor(prefix, number) { super(); this.text = `（${prefix} ${number}）`; }
@@ -460,7 +523,7 @@ function buildDecorations(plugin, state) {
       if (fence) {
         if (new RegExp('^ {0,3}' + fence[0] + '{' + fence.length + ',}\\s*$').test(rawLines[i] || '')) fence = null;
       } else if (fenceMark) fence = fenceMark[1];
-      const structural = /^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s|\||!\[|!\[\[|\{#|:{1,3}(?:\s|$)|<|\$\$|[-*_]{3,}\s*$)/.test(line);
+      const structural = /^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s|\||!\[|!\[\[|\{#|:{1,3}(?:\s|$)|<(?!\/?(?:sub|sup|span|em|strong|b|i|u|s|del|mark|small|abbr|cite|q|code|a)(?:\s|>))|\$\$|[-*_]{3,}\s*$)/i.test(line);
       if (offset>frontmatterEnd && content && !structural && !inMath && !inFence &&
         !inFigure && !inTable && !inCaptionDiv)
         widgets.push(Decoration.line({class:'pcp-prose-line'}).range(offset));
@@ -565,7 +628,11 @@ function buildDecorations(plugin, state) {
     widgets.push(Decoration.replace({widget: new EqLabelWidget(eqPrefix, equation.number), block: true, inclusive: false})
       .range(equation.from, equation.to));
   }
+  const highlights=htmlHighlights(text).filter(row=>/\$|\[@|@(?:fig|tbl|eq):/.test(row.body) && !touches(row.from,row.to));
+  for(const row of highlights) widgets.push(Decoration.replace({widget:new HtmlHighlightWidget(plugin,row,file,
+    {numbers:parsed.numbers,tableNumbers:parsed.tableNumbers,eqNumbers:parsed.eqNumbers,prefix,tablePrefix,eqPrefix}),inclusive:false}).range(row.from,row.to));
   if (!plugin.legacy()) for (const reference of parsed.references) {
+    if(highlights.some(row=>reference.from>=row.from && reference.to<=row.to))continue;
     if (touches(reference.from, reference.to)) continue;
     widgets.push(Decoration.replace({widget: new ReferenceWidget(reference,
       reference.type === 'tbl' ? tablePrefix : reference.type === 'eq' ? eqPrefix : prefix), inclusive: false})
@@ -794,7 +861,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
       },
       provide: field => EditorView.decorations.from(field)
     });
-    this.registerEditorExtension(this.field);
+    this.registerEditorExtension(Prec ? Prec.highest(this.field) : this.field);
     this.referenceSuggest = new ReferenceSuggest(this.app);
     this.registerEditorSuggest(this.referenceSuggest);
     this.blankStatus = this.addStatusBarItem();
