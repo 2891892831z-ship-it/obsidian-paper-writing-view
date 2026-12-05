@@ -5,7 +5,7 @@ const {StateField, StateEffect, EditorState, Prec} = require('@codemirror/state'
 const {Decoration, EditorView, WidgetType} = require('@codemirror/view');
 const {scanDocument, imageInventory, citationMap, maskExamples, blankLineViolations, referenceItems, documentIssues, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
-  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationFailure,captionHandoff,importCaptionHandoff} = require('./core');
+  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate} = require('./core');
 
 const refreshEffect = StateEffect.define();
 const DEFAULTS = {prefix: '图', align: 'center', bold: false, showUnlabelled: true, citations: true, centerImages: true, optimizeTables: true, indentParagraphs: true, compactBlankLines: true, blankLineWarnings: true, wordSpacing: true,
@@ -14,7 +14,8 @@ const DEFAULTS = {prefix: '图', align: 'center', bold: false, showUnlabelled: t
   bodyThemeColor: true, bodyColor: '#222222', referenceColor: '#3498db', captionThemeColor: true, captionColorCustom: '#222222',
   paragraphGap: 10, indentSize: 2, captionScale: 0.875, captionLineHeight: 1.65, tableSize: 12, tableLineHeight: 1,
   quietBlankWarnings: true, fakeScriptWarnings: true, performanceMode: 'auto', appearanceProfiles: {}, manuscriptLanguages: {}, languageAppearance: {},
-  translationEndpoint: 'https://api.openai.com/v1', translationModel: '', translationReasoning:'default'};
+  translationEndpoint: 'https://api.openai.com/v1', translationModel: '', translationReasoning:'default',
+  statusBar: {blank: true, performance: true, script: true, language: true, wordCount: true}};
 
 const APPEARANCE_KEYS = ['chineseFont','latinFont','punctuationSong','bodySize','bodyLineHeight','bodyThemeColor','bodyColor',
   'referenceColor','captionThemeColor','captionColorCustom','paragraphGap','indentSize','captionScale','captionLineHeight','tableSize','tableLineHeight',
@@ -690,6 +691,16 @@ class CaptionSettings extends PluginSettingTab {
       .addDropdown(d=>d.addOptions({auto:'自动（大稿件优先轻量）',normal:'普通',lite:'轻量写作（手动检查）'}).setValue(this.plugin.settings.performanceMode==='large'?'lite':this.plugin.settings.performanceMode).onChange(async value=>{
         await this.plugin.setPerformanceMode(value);
       }));
+    const statusSection=el.createEl('details',{cls:'pcp-settings-section'});
+    statusSection.createEl('summary',{text:'状态栏显示'});
+    statusSection.createEl('p',{text:'选择状态栏显示哪些指示。Word 字数按导出后的字数口径实时估算（中文字符与标点各计 1、英文/数字连续串计 1；已剔除 Frontmatter、Markdown 语法、引用键、图片路径与公式），实际字数以导出的 Word 为准。'});
+    for(const [key,label] of [['blank','空行检查'],['performance','性能模式'],['script','上下标检查'],['language','稿件语言'],['wordCount','Word 字数']])
+      new Setting(statusSection).setName(label).addToggle(t=>t.setValue(this.plugin.settings.statusBar?.[key]!==false).onChange(async v=>{
+        this.plugin.settings.statusBar=this.plugin.settings.statusBar||{};
+        this.plugin.settings.statusBar[key]=v;
+        await this.plugin.saveData(this.plugin.settings);
+        this.plugin.updateBlankStatus();
+      }));
     new Setting(el).setName('全文检查与刷新').setDesc('立即检查空行和虚假上下标；普通模式同时更新图表预览。轻量写作保持原生显示。')
       .addButton(b=>b.setButtonText('立即检查').onClick(()=>this.plugin.checkWholeDocument()));
     new Setting(el).setName('正在调整的外观').setDesc('中英文各自保存字号、行距、段间距、颜色、图注和表格外观。')
@@ -884,6 +895,8 @@ module.exports = class PaperCaptionPreview extends Plugin {
     this.languageStatus.setAttribute('role','button');this.languageStatus.setAttribute('tabindex','0');
     this.registerDomEvent(this.languageStatus,'click',()=>this.selectManuscriptLanguage(this.languageStatusView));
     this.registerDomEvent(this.languageStatus,'keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();this.selectManuscriptLanguage(this.languageStatusView);}});
+    this.wordCountStatus=this.addStatusBarItem();
+    this.wordCountStatus.classList.add('pcp-wordcount-status');
     this.blankStatus.classList.add('pcp-blank-status');
     this.blankStatus.setAttribute('role', 'button');
     this.blankStatus.setAttribute('tabindex', '0');
@@ -1031,7 +1044,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     const lite=view?.file&&view.editor&&this.performanceFor(view.editor.cm?.state?.doc || view.editor.getValue(),view.file).lite;
     const pending=!!this.largePending.get(view?.file?.path)?.dirty || !!lite && !forceChecks;
     if(this.performanceStatus){
-      this.performanceStatus.style.display=view?.file&&view.editor?'':'none';
+      this.performanceStatus.style.display=view?.file&&view.editor&&this.settings.statusBar?.performance!==false?'':'none';
       if(view?.file&&view.editor){
         const mode=this.performanceFor(view.editor.cm?.state?.doc || view.editor.getValue(),view.file);
         this.performanceStatus.setText(`${mode.lite?'轻量写作':mode.large?'大稿件':'普通'} · ${mode.mode==='auto'?'自动':'手动'}${pending?' · 手动检查':''}`);
@@ -1040,7 +1053,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     }
     const analysis=view?.file&&view.editor&&!pending ? lite ? {text:view.editor.getValue()} : this.documentAnalysis(view.editor.cm?.state?.doc || view.editor.getValue()) : null;
     if (this.scriptStatus) {
-      this.scriptStatus.style.display = view?.file && view.editor && this.settings.fakeScriptWarnings ? '' : 'none';
+      this.scriptStatus.style.display = view?.file && view.editor && this.settings.fakeScriptWarnings && this.settings.statusBar?.script !== false ? '' : 'none';
       if (view?.file && view.editor && this.settings.fakeScriptWarnings) {
         const count = pending ? 0 : (analysis.scripts ??= fakeScriptViolations(analysis.text)).length;
         this.scriptStatus.setText(pending ? '上下标待检查' : count ? `虚假上下标 ${count} 处 · 点击检查` : '上下标检查 ✓');
@@ -1051,7 +1064,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     }
     this.languageStatusView=view;
     if(this.languageStatus) {
-      this.languageStatus.style.display=view?.file&&view.editor?'':'none';
+      this.languageStatus.style.display=view?.file&&view.editor&&this.settings.statusBar?.language!==false?'':'none';
       if(view?.file&&view.editor){
         const doc=view.editor.cm?.state?.doc;
         const languageText=analysis?.text ?? this.languageCache.get(view.file.path)?.text ??
@@ -1062,7 +1075,24 @@ module.exports = class PaperCaptionPreview extends Plugin {
         this.languageStatus.setAttribute('title',view.file.path+'\n识别依据：'+decision.source+(decision.uncertain?'；正文较短或中英混排，建议手动确认':'')+'\n点击选择稿件语言');
       }
     }
-    if (!view?.file || !view.editor) { this.blankStatus.style.display = 'none'; return; }
+    if (this.wordCountStatus) {
+      if (!view?.file || !view.editor || this.settings.statusBar?.wordCount === false) {
+        this.wordCountStatus.style.display = 'none';
+      } else if (!pending) {
+        this.wordCountStatus.style.display = '';
+        this.wordCountView = view;
+        globalThis.clearTimeout(this.wordCountTimer);
+        this.wordCountTimer = globalThis.setTimeout(() => {
+          if (this.disposed || this.wordCountView !== this.markdownView()) return;
+          try {
+            const estimate = wordCountEstimate(this.wordCountView.editor.getValue());
+            this.wordCountStatus.setText('≈' + estimate.toLocaleString('en-US') + ' 字');
+            this.wordCountStatus.setAttribute('title', this.wordCountView.file.path + '\n按 Word 字数口径估算：中文字符与标点各计 1、英文/数字连续串计 1；已剔除 Frontmatter、Markdown 语法、引用键、图片路径与公式。实际字数以导出的 Word 为准。');
+          } catch (error) {}
+        }, 300);
+      }
+    }
+    if (!view?.file || !view.editor || this.settings.statusBar?.blank === false) { this.blankStatus.style.display = 'none'; return; }
     this.blankStatus.style.display = '';
     const count = pending ? 0 : (analysis.blanks ??= blankLineViolations(analysis.text).violations).length;
     this.blankStatus.setText(pending ? '空行待检查' : count ? `缺空行 ${count} 处 · 点击检查` : '空行检查 ✓');
@@ -1864,7 +1894,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     this.translationApiKey='';
     this.restoreScopedCitationPaths?.();
     this.disposed = true; globalThis.clearTimeout(this.refreshTimer); globalThis.clearTimeout(this.tableTimer);
-    globalThis.clearTimeout(this.blankStatusTimer);
+    globalThis.clearTimeout(this.blankStatusTimer); globalThis.clearTimeout(this.wordCountTimer);
     for(const entry of this.largePending.values())globalThis.clearTimeout(entry.timer);
     this.largePending.clear();this.analysisCache.clear();this.languageCache.clear();this.sizeSnapshots.clear();
     for (const host of this.nativeImages) { host.querySelector('.pcp-native-toolbar')?.remove();host.classList.remove('pcp-unified-native');host.closest('.cm-embed-block')?.classList.remove('pcp-unified-block'); }

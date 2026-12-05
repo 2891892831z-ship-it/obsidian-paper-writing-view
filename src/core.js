@@ -646,6 +646,54 @@ function captionBatchEdits(text, entries, timestamp) {
   return changes;
 }
 
+// Word 字数口径估算辅助：剔除不进入 Word 正文的语法噪声。
+// 口径经 Word 2024 COM ComputeStatistics 实测校准：
+//   汉字、中文标点各计 1；成对破折号（——）与省略号（……）各计 1；
+//   英文/数字连续串计 1（如 "abc123 456"=2、"hello world 123"=3）。
+function normalizeForWordCount(text) {
+  let t = String(text);
+  t = t.replace(/^﻿?---[^\n]*\r?\n[\s\S]*?\r?\n---[^\n]*\r?\n?/, '\n');
+  t = t.replace(/<!--[\s\S]*?-->/g, ' ').replace(/%%[\s\S]*?%%/g, ' ');
+  t = t.replace(/^(```+|~~~+)[^\n]*\r?\n([\s\S]*?)^\1[^\n]*\r?\n?/gm, (m, fence, body) => body);
+  t = t.replace(/\$\$[\s\S]*?\$\$(\s*\{#eq:[^\n}]*\})?/g, (m, tag) => tag ? ' 1 ' : ' ');
+  t = t.replace(/\$[^\n$]+?\$/g, ' ');
+  t = t.replace(/\[@[^\]]*\]/g, ' 1 ');
+  t = t.replace(/@(?:fig|tbl|eq|sec)[:][\w.\-]+/g, ' 1 ');
+  t = t.replace(/(^|[\s(（])@[A-Za-z0-9][\w.\-]*/g, '$1 1 ');
+  t = t.replace(/\[\^\d+\](?!:)/g, ' ');
+  t = t.replace(/^\[\^\d+\]\s*:\s*/gm, ' ');
+  t = t.replace(/!\[\[([^\]|]*)(?:\|([^\]]*))?\]\]/g, (m, src, alt) => alt || ' ');
+  t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, (m, alt) => alt || ' ');
+  t = t.replace(/\[\[([^\]|]*)(?:\|([^\]]*))?\]\]/g, (m, target, alias) => alias || target || ' ');
+  t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, (m, label) => label || ' ');
+  t = t.replace(/<[^>\n]+>/g, ' ');
+  t = t.replace(/^:::[^\n]*$/gm, ' ');
+  t = t.replace(/\[![^\]]*\]/g, ' ');
+  t = t.replace(/^\s*\|?[\s:|\-]+\|[\s:|\-]*$/gm, ' ');
+  t = t.replace(/\|/g, ' ');
+  t = t.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  t = t.replace(/^\s{0,3}>+\s?/gm, '');
+  t = t.replace(/^(\s*)(?:[-*+]|\d+[.)])\s+(?=\S)/gm, '$1');
+  t = t.replace(/\\([^\s\\])/g, '$1');
+  t = t.replace(/~~([^~\n]+)~~/g, '$1');
+  t = t.replace(/~([^~\n]+)~/g, '$1');
+  t = t.replace(/\^([^\^\n]+)\^/g, '$1');
+  t = t.replace(/\*\*\*|\*\*|==|__/g, ' ');
+  t = t.replace(/\*|_/g, ' ');
+  t = t.replace(/—{2,}/g, '—').replace(/…{2,}/g, '…');
+  return t;
+}
+
+function wordCountEstimate(text) {
+  const t = normalizeForWordCount(text);
+  let count = 0;
+  const cjk = t.match(/[、-〿㐀-䶿一-鿿豈-﫿！-～—…‘’“”]/g);
+  if (cjk) count += cjk.length;
+  const words = t.match(/[A-Za-z0-9Ͱ-Ͽ]+(?:['’\-.][A-Za-z0-9Ͱ-Ͽ]+)*/g);
+  if (words) count += words.length;
+  return count;
+}
+
 module.exports = {scanDocument, imageAt, imageInventory, maskExamples, citationMap, blankLineViolations, referenceItems, documentIssues, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
-  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationReasoning, translationFailure,captionHandoff,importCaptionHandoff};
+  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationReasoning, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate};
