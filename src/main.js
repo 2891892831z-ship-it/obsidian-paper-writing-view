@@ -1,9 +1,9 @@
 'use strict';
-const {Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownView, EditorSuggest,
+const {Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownView, EditorSuggest, ItemView,
   editorInfoField, editorLivePreviewField, sanitizeHTMLToDom, MarkdownRenderer, Component, setIcon, renderMath, finishRenderMath, Platform, requestUrl} = require('obsidian');
 const {StateField, StateEffect, EditorState, Prec} = require('@codemirror/state');
 const {Decoration, EditorView, WidgetType} = require('@codemirror/view');
-const {scanDocument, imageInventory, citationMap, maskExamples, blankLineViolations, referenceItems, documentIssues, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
+const {scanDocument, imageInventory, citationMap, maskExamples, blankLineViolations, referenceItems, documentIssues, headingOutline, chapterNumbers, plainCaption, captionEnglishStatus, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
   captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate} = require('./core');
 
@@ -15,7 +15,8 @@ const DEFAULTS = {prefix: '图', align: 'center', bold: false, showUnlabelled: t
   paragraphGap: 10, indentSize: 2, captionScale: 0.875, captionLineHeight: 1.65, tableSize: 12, tableLineHeight: 1,
   quietBlankWarnings: true, fakeScriptWarnings: true, performanceMode: 'auto', appearanceProfiles: {}, manuscriptLanguages: {}, languageAppearance: {},
   translationEndpoint: 'https://api.openai.com/v1', translationModel: '', translationReasoning:'default',
-  statusBar: {blank: true, performance: true, script: true, language: true, wordCount: true}};
+  statusBar: {blank: true, performance: true, script: true, language: true, wordCount: true},
+  outlineNumbering: 'sequence'};
 
 const APPEARANCE_KEYS = ['chineseFont','latinFont','punctuationSong','bodySize','bodyLineHeight','bodyThemeColor','bodyColor',
   'referenceColor','captionThemeColor','captionColorCustom','paragraphGap','indentSize','captionScale','captionLineHeight','tableSize','tableLineHeight',
@@ -846,6 +847,196 @@ class CaptionSettings extends PluginSettingTab {
   }
 }
 
+const OUTLINE_VIEW_TYPE = 'pcp-document-outline';
+const OUTLINE_TABS = [
+  {key: 'headings', label: '标题', icon: 'list-tree'},
+  {key: 'figs', label: '图', icon: 'image'},
+  {key: 'tbls', label: '表', icon: 'table'},
+  {key: 'eqs', label: '式', icon: 'sigma'}
+];
+
+// 图表目录：常驻侧栏，标题 / 图 / 表三个页签随当前笔记实时刷新，点击条目跳转。
+class DocumentOutlineView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.tab = 'figs';
+    this.cache = {headings: [], figs: [], tbls: []};
+    this.filter = '';
+    this.filePath = null;
+    this.renderTimer = null;
+    this.renderToken = 0;
+    this.navigation = false;
+  }
+  getViewType() {return OUTLINE_VIEW_TYPE;}
+  getDisplayText() {return '图表目录';}
+  getIcon() {return 'list-tree';}
+  onOpen() {
+    const root = this.contentEl.createDiv({cls: 'pcp-outline'});
+    const header = root.createDiv({cls: 'pcp-outline-tabs'});
+    this.tabButtons = {};
+    for (const spec of OUTLINE_TABS) {
+      const button = header.createEl('button', {cls: 'pcp-outline-tab', attr: {'aria-label': spec.label + '目录'}});
+      setIcon(button.createSpan({cls: 'pcp-outline-tab-icon'}), spec.icon);
+      button.createSpan({cls: 'pcp-outline-tab-label', text: spec.label});
+      const count = button.createSpan({cls: 'pcp-outline-tab-count'});
+      button.addEventListener('click', () => this.setTab(spec.key));
+      this.tabButtons[spec.key] = {button, count};
+    }
+    const navigator = header.createEl('button', {cls: 'pcp-outline-nav', attr: {'aria-label': '打开图表与公式导航（公式、翻译与问题检查）'}});
+    setIcon(navigator, 'text-search');
+    navigator.addEventListener('click', () => this.plugin.openNavigation());
+    this.modeButton = header.createEl('button', {cls: 'pcp-outline-nav pcp-outline-mode', attr: {'aria-label': this.modeTip()}});
+    this.modeButton.addEventListener('click', () => this.toggleNumbering());
+    this.updateModeButton();
+    const filterRow = root.createDiv({cls: 'pcp-outline-filter'});
+    this.filterInput = filterRow.createEl('input', {attr: {type: 'search', placeholder: '筛选（题名 / 标签 / 章节）…'}});
+    this.filterInput.addEventListener('input', () => {this.filter = this.filterInput.value; this.draw();});
+    this.banner = root.createDiv({cls: 'pcp-outline-banner'});
+    this.banner.hide();
+    this.list = root.createDiv({cls: 'pcp-outline-list'});
+    this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.queueRender()));
+    this.registerEvent(this.app.workspace.on('file-open', () => this.queueRender()));
+    this.registerEvent(this.app.workspace.on('editor-change', () => this.queueRender()));
+    this.setTab(this.tab);
+    return this.render();
+  }
+  onClose() {globalThis.clearTimeout(this.renderTimer); return Promise.resolve();}
+  numberingMode() {return this.plugin.settings.outlineNumbering === 'chapter' ? 'chapter' : 'sequence';}
+  modeTip() {
+    return this.numberingMode() === 'sequence'
+      ? '编号：全文顺序（图 1、图 2、图 3…，与当前导出一致）。点击切换为章节号（图 1-1）'
+      : '编号：按章节（图 1-1、图 1-2…）。点击切换为全文顺序（图 1、图 2、图 3）';
+  }
+  updateModeButton() {
+    if (!this.modeButton) return;
+    this.modeButton.setText(this.numberingMode() === 'sequence' ? '1, 2, 3' : '1-1');
+    this.modeButton.setAttribute('aria-label', this.modeTip());
+  }
+  async toggleNumbering() {
+    this.plugin.settings.outlineNumbering = this.numberingMode() === 'sequence' ? 'chapter' : 'sequence';
+    try {await this.plugin.saveData(this.plugin.settings);} catch {}
+    this.updateModeButton();
+    this.render();
+  }
+  setTab(tab) {
+    this.tab = tab;
+    for (const [key, entry] of Object.entries(this.tabButtons || {})) entry.button.classList.toggle('is-active', key === tab);
+    this.draw();
+  }
+  queueRender() {
+    globalThis.clearTimeout(this.renderTimer);
+    this.renderTimer = globalThis.setTimeout(() => {this.renderTimer = null; this.render();}, 300);
+  }
+  markdownViewFor(path) {
+    const leaves = this.app.workspace.getLeavesOfType('markdown');
+    return leaves.map(leaf => leaf.view).find(view => view?.file?.path === path && view.getMode() !== 'preview' && view.editor)
+      || leaves.map(leaf => leaf.view).find(view => view?.file?.path === path);
+  }
+  async render() {
+    let file = this.app.workspace.getActiveFile();
+    if ((!file || file.extension !== 'md') && this.filePath) file = this.app.vault.getAbstractFileByPath(this.filePath);
+    if (!file || file.extension !== 'md') {
+      this.filePath = null;
+      this.cache = {headings: [], figs: [], tbls: []};
+      if (this.banner) {this.banner.setText('打开一个 Markdown 笔记后，这里显示当前文件的标题 / 图 / 表目录。'); this.banner.show();}
+      this.updateCounts(); this.draw(); return;
+    }
+    this.filePath = file.path;
+    const token = ++this.renderToken;
+    const view = this.markdownViewFor(file.path);
+    let text;
+    try {text = view?.editor ? view.editor.getValue() : await this.app.vault.cachedRead(file);}
+    catch {return;}
+    if (token !== this.renderToken) return;
+    const lineAt = offset => text.slice(0, offset).split('\n').length;
+    const parsed = scanDocument(text);
+    const headings = headingOutline(text);
+    const sectionWalker = () => {let index = 0, current = null; return row => {
+      while (index < headings.length && headings[index].from < row.from) current = headings[index++];
+      return current ? current.text : '';
+    };};
+    const figSection = sectionWalker(), tblSection = sectionWalker();
+    const chapterMode = this.numberingMode() === 'chapter';
+    const chapter = chapterMode ? chapterNumbers(text, parsed, headings) : null;
+    const figLabel = row => {
+      if (!row.id) return '';
+      const n = chapterMode ? chapter.figNumbers.get(row.id) : parsed.numbers.get(row.id);
+      return n != null ? '图 ' + n : '';
+    };
+    const tblLabel = row => {
+      const n = chapterMode ? chapter.tblNumbers.get(row.id) : parsed.tableNumbers.get(row.id);
+      return n != null ? '表 ' + n : '';
+    };
+    const eqSection = sectionWalker();
+    const eqLabel = row => {
+      const n = chapterMode ? chapter.eqNumbers.get(row.id) : parsed.eqNumbers.get(row.id);
+      return n != null ? '式 ' + n : '';
+    };
+    this.cache = {
+      headings: headings.map(row => ({title: row.text || '(空标题)', from: row.from, level: row.level, line: lineAt(row.from), id: '', ctx: '', label: ''})),
+      figs: imageInventory(text).map(row => ({title: plainCaption(row.caption || row.src || ''), from: row.from, id: row.id || '', line: lineAt(row.from), ctx: figSection(row), label: figLabel(row)})),
+      tbls: parsed.tables.map(row => ({title: plainCaption(row.caption), from: row.from, id: row.id || '', line: lineAt(row.from), ctx: tblSection(row), label: tblLabel(row)})),
+      eqs: parsed.equations.map(row => {
+        // Same formula extraction as referenceItems: the content of the $$ block
+        // that directly precedes the {#eq:} label line.
+        const before = text.slice(0, row.from).trimEnd();
+        const body = before.endsWith('$$') ? before.slice(0, -2) : '';
+        const formula = body ? body.slice(body.lastIndexOf('$$') + 2).trim() : '';
+        return {title: plainCaption(formula) || '#' + row.id, from: row.from, id: row.id || '', line: lineAt(row.from), ctx: eqSection(row), label: eqLabel(row)};
+      })
+    };
+    if (this.banner) this.banner.hide();
+    this.updateCounts(); this.draw();
+  }
+  updateCounts() {
+    for (const spec of OUTLINE_TABS) {
+      const entry = this.tabButtons?.[spec.key];
+      if (entry) entry.count.setText(String((this.cache[spec.key] || []).length));
+    }
+  }
+  draw() {
+    if (!this.list) return;
+    this.list.empty();
+    const rows = this.cache[this.tab] || [];
+    const query = (this.filter || '').trim().toLocaleLowerCase();
+    const filtered = query ? rows.filter(row => [row.title, row.label, row.id ? '#' + row.id : '', row.ctx].join(' ').toLocaleLowerCase().includes(query)) : rows;
+    if (!filtered.length) {
+      this.list.createDiv({cls: 'pcp-outline-empty', text: query ? '没有匹配的条目。' : this.emptyMessage()});
+      return;
+    }
+    for (const row of filtered) {
+      const item = this.list.createDiv({cls: 'pcp-outline-item'});
+      if (this.tab === 'headings') item.style.paddingLeft = (8 + (row.level - 1) * 14) + 'px';
+      const main = item.createDiv({cls: 'pcp-outline-main'});
+      if (row.label) main.createSpan({cls: 'pcp-outline-badge', text: row.label});
+      main.createSpan({cls: 'pcp-outline-caption', attr: {title: row.title}, text: row.title});
+      main.createSpan({cls: 'pcp-outline-line', text: '第 ' + row.line + ' 行'});
+      if (this.tab !== 'headings') {
+        const meta = [row.ctx, row.id ? '#' + row.id : ''].filter(Boolean).join(' · ');
+        if (meta) item.createDiv({cls: 'pcp-outline-ctx', text: meta});
+      }
+      item.addEventListener('click', () => this.jumpTo(row));
+    }
+  }
+  emptyMessage() {
+    if (this.tab === 'headings') return '当前笔记没有标题。';
+    if (this.tab === 'figs') return '当前笔记没有图片或 {#fig:} 图标签。';
+    if (this.tab === 'eqs') return '当前笔记没有 {#eq:} 公式标签。';
+    return '当前笔记没有 {#tbl:} 表标签。';
+  }
+  jumpTo(row) {
+    if (!this.filePath) return;
+    const view = this.markdownViewFor(this.filePath);
+    if (!view) return new Notice('没有找到打开的笔记视图。');
+    if (view.getMode && view.getMode() === 'preview') return new Notice('阅读模式暂不支持点击跳转，请切换到编辑视图。');
+    const pos = view.editor.offsetToPos(row.from);
+    view.editor.setCursor(pos);
+    view.editor.scrollIntoView({from: pos, to: pos}, true);
+    view.editor.focus();
+  }
+}
+
 module.exports = class PaperCaptionPreview extends Plugin {
   async onload() {
     this.disposed = false;
@@ -928,6 +1119,16 @@ module.exports = class PaperCaptionPreview extends Plugin {
     this.addCommand({id:'check-whole-document',name:'全文检查与刷新',callback:()=>this.checkWholeDocument()});
     this.addCommand({id: 'diagnose-captions', name: '检查当前笔记图注', callback: () => this.diagnose()});
     this.addCommand({id: 'figure-navigation', name: '图表与公式导航', callback: () => this.openNavigation()});
+    this.registerView(OUTLINE_VIEW_TYPE, leaf => new DocumentOutlineView(leaf, this));
+    this.addCommand({id: 'heading-outline', name: '打开标题目录', callback: () => this.openOutline('headings')});
+    this.addCommand({id: 'figure-outline', name: '打开图目录', callback: () => this.openOutline('figs')});
+    this.addCommand({id: 'table-outline', name: '打开表目录', callback: () => this.openOutline('tbls')});
+    this.addCommand({id: 'equation-outline', name: '打开公式目录', callback: () => this.openOutline('eqs')});
+    this.registerEvent(this.app.workspace.on('editor-menu', menu => {
+      const file=this.app.workspace.getActiveFile();
+      if(!file || file.extension!=='md')return;
+      for(const spec of OUTLINE_TABS) menu.addItem(item => item.setTitle('查看'+spec.label+'目录').setIcon(spec.icon).onClick(() => this.openOutline(spec.key)));
+    }));
     const chineseCommand=(id,name,run)=>this.addCommand({id,name,checkCallback:checking=>{
       const view=this.markdownView(),doc=view?.editor?.cm?.state?.doc;
       const sample=doc?doc.sliceString(0,Math.min(doc.length,30000)):view?.editor?.getValue()||'';
@@ -936,7 +1137,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     }});
     chineseCommand('translate-caption','翻译英文图题／表题',view=>this.openCaptionTranslation(view));
     chineseCommand('batch-translate-captions','批量生成英文图表题',view=>this.openBatchCaptionTranslation(view));
-    this.addRibbonIcon?.('list-tree', '图表与公式导航', () => this.openNavigation());
+    this.addRibbonIcon?.('list-tree', '图表目录', () => this.openOutline('figs'));
     this.addCommand({id: 'fix-current-blank', name: '补齐光标附近这一处空行', callback: () => this.fixBlankLines(undefined, true)});
     this.addCommand({id:'manuscript-language',name:'选择当前稿件语言',callback:()=>this.selectManuscriptLanguage()});
     this.addCommand({id:'citation-language-check',name:'检查稿件语言与引用样式',callback:()=>this.checkCitationLanguage()});
@@ -1284,18 +1485,25 @@ module.exports = class PaperCaptionPreview extends Plugin {
     modal.contentEl.createEl('h2',{text:'图表与公式导航'});
     modal.contentEl.createEl('p',{text:path});
     const chinese=this.languageFor(view.file,view.editor.getValue())==='zh';
-    if(chinese)modal.contentEl.createEl('button',{text:'批量生成英文图表题'}).onclick=()=>{modal.close();this.openBatchCaptionTranslation(view);};
+    const batchButton=modal.contentEl.createEl('button',{text:'批量生成英文图表题'});
+    batchButton.onclick=()=>{modal.close();this.openBatchCaptionTranslation(view);};
+    batchButton.hidden=true;
     const search=modal.contentEl.createEl('input',{attr:{type:'search',placeholder:'搜索标题、标签、路径或问题'}});
     const list=modal.contentEl.createDiv({cls:'pcp-navigation-list'});
     const draw=()=>{
       list.empty();if(view.file?.path!==path){list.setText('笔记已切换，请重新打开导航。');return;}
       const text=view.editor.getValue(), parsed=scanDocument(text);
+      const english=captionEnglishStatus(text,parsed);
+      const needsEnglish=row=>['图','表'].includes(row.type)&&row.id&&!english.get((row.type==='图'?'fig':'tbl')+':'+row.id);
       const issues=documentIssues(text,src=>this.resolveImage(src,path));
       const rows=[...imageInventory(text).map(f=>({...f,type:'图',title:f.caption||f.src})),
         ...parsed.tables.map(f=>({...f,type:'表',title:f.caption})),...parsed.equations.map(f=>({...f,type:'式',title:f.id})),
         ...issues.map(f=>({...f,type:'需核实',title:f.message}))].sort((a,b)=>a.from-b.from);
       const query=search.value.trim().toLocaleLowerCase();
       const filtered=rows.filter(r=>[r.title,r.id,r.src,r.type].join(' ').toLocaleLowerCase().includes(query));
+      const missing=rows.filter(needsEnglish).length;
+      batchButton.setText(`批量生成英文图表题（缺 ${missing} 条）`);
+      batchButton.hidden=!chinese||!missing;
       if(!filtered.length)list.createEl('p',{text:'没有匹配的图表、公式或问题。'});
       for(const row of filtered) {
         const setting=new Setting(list).setName(`${row.type}${row.number??''} · ${row.title}`).setDesc(`第 ${text.slice(0,row.from).split('\n').length} 行${row.id?' · '+row.id:''}`)
@@ -1303,13 +1511,24 @@ module.exports = class PaperCaptionPreview extends Plugin {
           if(view.file?.path!==path || view.editor.getValue()!==text) {draw();return new Notice('笔记已变化，已刷新导航，请重新选择。');}
           modal.close();const pos=view.editor.offsetToPos(row.from);view.editor.setCursor(pos);view.editor.scrollIntoView({from:pos,to:pos},true);view.editor.focus();
         }));
-        if(chinese && row.id && ['图','表'].includes(row.type)) setting.addButton(b=>b.setButtonText('翻译英文题注').onClick(()=>{
+        if(chinese && needsEnglish(row)) setting.addButton(b=>b.setButtonText('翻译英文题注').onClick(()=>{
           if(view.file?.path!==path || view.editor.getValue()!==text) {draw();return new Notice('笔记已变化，请重新选择。');}
           modal.close();this.openCaptionTranslation(view,row.from);
         }));
       }
     };
     search.oninput=draw;modal.contentEl.createEl('button',{text:'刷新列表'}).onclick=draw;draw();modal.open();return modal;
+  }
+  async openOutline(tab) {
+    const workspace=this.app.workspace;
+    let leaf=workspace.getLeavesOfType(OUTLINE_VIEW_TYPE)[0];
+    if(!leaf) {
+      leaf=workspace.getRightLeaf(false);
+      if(!leaf)return;
+      await leaf.setViewState({type: OUTLINE_VIEW_TYPE, active: true});
+    }
+    workspace.revealLeaf(leaf);
+    if(leaf.view instanceof DocumentOutlineView)leaf.view.setTab(tab);
   }
   async waitTranslationRetry(seconds, cancelled) {
     for(let i=0;i<seconds;i++){
@@ -1905,6 +2124,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
       leaf.view.containerEl.classList.remove('pcp-preview-scope', 'pcp-center-images', 'pcp-optimize-tables', 'pcp-compact-blanks', 'pcp-blank-warn-on', 'pcp-word-spacing', 'pcp-quiet-blanks', 'pcp-english', 'pcp-indent-paragraphs');
       for (const key of Object.keys(appearanceVariables(this.settings))) leaf.view.containerEl.style.removeProperty(key);
     }
+    this.app.workspace.detachLeavesOfType?.(OUTLINE_VIEW_TYPE);
     // Legacy plugin recomputes on selection transactions when this plugin is unloaded.
     globalThis.setTimeout(() => {
       for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {

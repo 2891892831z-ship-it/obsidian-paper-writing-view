@@ -1,9 +1,9 @@
 {
   "id": "paper-caption-preview",
   "name": "Paper Writing View",
-  "version": "0.17.0",
+  "version": "0.18.6",
   "minAppVersion": "1.5.0",
-  "description": "Word 式中英文论文排版、字体与间距设置、图表公式预览和引用补全，保留 Markdown 源码。",
+  "description": "Word 式中英文论文排版、字体与间距设置、图表公式预览、标题/图/表目录和引用补全，保留 Markdown 源码。",
   "author": "早点睡觉",
   "isDesktopOnly": false
 }

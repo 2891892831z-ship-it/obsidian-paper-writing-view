@@ -17,9 +17,9 @@ async function fixture(text, mode = 'auto') {
   class Plugin {
     async loadData(){return {citations:false,performanceMode:mode};}
     registerEditorExtension(){} registerEditorSuggest(){} addSettingTab(){} addCommand(){} registerEvent(){}
-    registerInterval(){} registerDomEvent(){} async saveData(){} addStatusBarItem(){return ui();}
+    registerInterval(){} registerDomEvent(){} registerView(){} async saveData(){} addStatusBarItem(){return ui();}
   }
-  const mocks = {obsidian:{Plugin,MarkdownView:class{},EditorSuggest:class{},PluginSettingTab:class{},
+  const mocks = {obsidian:{Plugin,MarkdownView:class{},EditorSuggest:class{},PluginSettingTab:class{},ItemView:class{},
     Notice:class{},editorInfoField:info,editorLivePreviewField:live},
     '@codemirror/state':cmState,'@codemirror/view':cmView,'./core':parser};
   const context={module:{exports:{}},require:n=>mocks[n],console,setInterval:()=>0,

@@ -265,6 +265,60 @@ function plainCaption(text) {
   return text.replace(/<[^>]*>/g, '').replace(/\[@[^\]]*\]/g, '').replace(/==|[*`]/g, '').replace(/\s+/g, ' ').trim();
 }
 
+// ATX heading outline: detection runs on masked text so frontmatter, fenced or
+// indented code and inline code never produce headings, while display text and
+// offsets come from the original document.
+function headingOutline(text) {
+  const rows = [];
+  let offset = 0;
+  for (const line of maskExamples(text).split('\n')) {
+    const clean = line.replace(/\r$/, '');
+    const match = /^ {0,3}(#{1,6})(?:[ \t]+([^\r\n]*))?[ \t]*$/.exec(clean);
+    if (match) {
+      const title = (match[2] || '').replace(/[ \t]+#+[ \t]*$/, '')
+        .replace(/\[\[([^\]|]*)(?:\|([^\]]*))?\]\]/g, (m, p1, p2) => p2 || p1);
+      rows.push({level: match[1].length, text: plainCaption(title), from: offset, to: offset + line.length});
+    }
+    offset += line.length + 1;
+  }
+  return rows;
+}
+
+// Chapter numbering for the outline, keyed by the chapter number written in the
+// level-1 heading text (第N章 / Chapter N / "N. Title"). This intentionally
+// differs from pandoc-crossref, which counts numbered top-level headings
+// positionally: theses keep 摘要/Abstract unmarked, so positional counting
+// shifts every chapter (第1章 would read as 3). Items before the first numbered
+// chapter keep plain sequential numbers; unnumbered headings (摘要/附录/致谢)
+// inherit the previous chapter label. The joiner is "-" following the thesis
+// tag style.
+function chapterNumbers(text, parsed = scanDocument(text), headings = headingOutline(text)) {
+  const chapterPattern = /(?:第\s*(\d{1,2})\s*章|chapter\s+(\d{1,2})|^(\d{1,2})(?:[.、．]\s*|\s+|$))/i;
+  const marks = [];
+  for (const h of headings) {
+    if (h.level !== 1) continue;
+    const m = chapterPattern.exec(h.text);
+    if (m) marks.push({from: h.from, label: m[1] || m[2] || m[3]});
+  }
+  const labelAt = offset => {let label = ''; for (const mark of marks) {if (mark.from < offset) label = mark.label; else break;} return label;};
+  const counters = new Map();
+  const figNumbers = new Map(), tblNumbers = new Map(), eqNumbers = new Map();
+  const fill = (rows, numbers, kind) => {
+    for (const row of [...rows].sort((a, b) => a.from - b.from)) {
+      if (!row.id || numbers.has(row.id)) continue;
+      const label = labelAt(row.from);
+      const per = counters.get(label) || {fig: 0, tbl: 0, eq: 0};
+      per[kind]++;
+      counters.set(label, per);
+      numbers.set(row.id, label ? label + '-' + per[kind] : String(per[kind]));
+    }
+  };
+  fill(parsed.figures, figNumbers, 'fig');
+  fill(parsed.tables, tblNumbers, 'tbl');
+  fill(parsed.equations, eqNumbers, 'eq');
+  return {figNumbers, tblNumbers, eqNumbers};
+}
+
 function referenceItems(text, query = '@') {
   const parsed = scanDocument(text);
   const prefix = /^@(fig|tbl|eq):/.exec(query);
@@ -395,6 +449,30 @@ function fakeScriptEdits(text, issues, timestamp) {
 function captionTargets(text, parsed = scanDocument(text)) {
   return [...parsed.figures.map(f=>({...f,type:'fig'})), ...parsed.tables.map(t=>({...t,type:'tbl'}))]
     .filter(row=>row.id && row.caption?.trim()).sort((a,b)=>a.from-b.from);
+}
+
+// For each labelled figure/table, whether an adjacent bilingual caption block
+// (custom-style "Figure/Table Caption EN") referencing the same label already
+// exists right after it — used so translation entry points only appear for
+// captions that are actually missing their English counterpart.
+function captionEnglishStatus(text, parsed = scanDocument(text)) {
+  const status = new Map();
+  for (const row of captionTargets(text, parsed)) {
+    let end = row.type==='fig' ? row.groupTo : row.to;
+    if (row.type==='tbl') {
+      const tail = text.slice(row.to);
+      const table = /^(?:[ \t]*\r?\n)+((?: {0,3}\|[^\r\n]*(?:\r?\n|$))+)/.exec(tail);
+      if (table) {
+        end = row.to + table[0].length;
+        while (/\r|\n/.test(text[end-1] || '') && end>row.to) end--;
+      }
+    }
+    const next = parsed.captionDivs.find(d=>d.from>=end && !text.slice(end,d.from).trim());
+    const has = !!next && new RegExp('^'+(row.type==='fig'?'Figure':'Table')+' Caption EN$','i').test(next.style)
+      && new RegExp('\\[-@'+row.type+':'+row.id.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\]').test(text.slice(next.contentFrom,next.contentTo));
+    status.set(row.type+':'+row.id, has);
+  }
+  return status;
 }
 
 function captionTranslationPlan(text, target, scope = 'excerpt', prepared) {
@@ -694,6 +772,6 @@ function wordCountEstimate(text) {
   return count;
 }
 
-module.exports = {scanDocument, imageAt, imageInventory, maskExamples, citationMap, blankLineViolations, referenceItems, documentIssues, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
+module.exports = {scanDocument, imageAt, imageInventory, maskExamples, citationMap, blankLineViolations, referenceItems, documentIssues, headingOutline, chapterNumbers, plainCaption, captionTargets, captionEnglishStatus, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
   captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationReasoning, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate};

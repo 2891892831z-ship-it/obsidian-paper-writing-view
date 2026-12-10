@@ -12,7 +12,7 @@ async function fixture(text, options = {}) {
   class Plugin {
     async loadData() { return {citations: false, indentParagraphs: false, ...options.settings}; }
     registerEditorExtension() {} registerEditorSuggest() {} addSettingTab() {} addCommand(command) {commands.push(command);} registerEvent() {} registerInterval() {}
-    registerDomEvent() {}
+    registerDomEvent() {} registerView() {}
     addStatusBarItem() { return ui(); }
   }
   class WidgetType {}
@@ -32,7 +32,7 @@ async function fixture(text, options = {}) {
     replace: spec => ({range: (from,to) => ({...spec,from,to})}),
     widget: spec => ({range: from => ({...spec,from,to:from})})};
   const mocks = {
-    obsidian: {Plugin,Modal,Setting,requestUrl:options.requestUrl,Notice:class{constructor(t){notices.push(t);}},EditorSuggest:class{},PluginSettingTab:class{},editorInfoField:info,editorLivePreviewField:live,setIcon(){}},
+    obsidian: {Plugin,Modal,Setting,requestUrl:options.requestUrl,Notice:class{constructor(t){notices.push(t);}},EditorSuggest:class{},PluginSettingTab:class{},ItemView:class{},editorInfoField:info,editorLivePreviewField:live,setIcon(){}},
     '@codemirror/state': {StateField:{define: spec => spec},StateEffect:{define:()=>({})},EditorState:{languageData:{of:()=>({})}}},
     '@codemirror/view': {WidgetType,Decoration:decorations,EditorView:{decorations:{from(){}}}},
     './core': require('../src/core')
