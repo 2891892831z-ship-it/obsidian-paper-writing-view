@@ -1,11 +1,11 @@
 'use strict';
 const {Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownView, EditorSuggest, ItemView,
-  editorInfoField, editorLivePreviewField, sanitizeHTMLToDom, MarkdownRenderer, Component, setIcon, renderMath, finishRenderMath, Platform, requestUrl} = require('obsidian');
+  editorInfoField, editorLivePreviewField, sanitizeHTMLToDom, MarkdownRenderer, Component, setIcon, renderMath, finishRenderMath, Platform, requestUrl, loadMathJS} = require('obsidian');
 const {StateField, StateEffect, EditorState, Prec} = require('@codemirror/state');
 const {Decoration, EditorView, WidgetType} = require('@codemirror/view');
 const {scanDocument, imageInventory, citationMap, maskExamples, blankLineViolations, referenceItems, documentIssues, headingOutline, chapterNumbers, plainCaption, captionEnglishStatus, blankLineEdits, fakeScriptViolations, fakeScriptEdits, performanceDecision,
   captionTargets, captionTranslationPlan, protectCaption, captionTranslationRequest, validateCaptionTranslation, captionTranslationEdits,
-  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate} = require('./core');
+  captionBatchRequest, parseCaptionBatch, captionBatchEdits, translationBase, translationFailure,captionHandoff,importCaptionHandoff,wordCountEstimate} = require('./core')
 
 const refreshEffect = StateEffect.define();
 const DEFAULTS = {prefix: '图', align: 'center', bold: false, showUnlabelled: true, citations: true, centerImages: true, optimizeTables: true, indentParagraphs: true, compactBlankLines: true, blankLineWarnings: true, wordSpacing: true,
@@ -16,7 +16,7 @@ const DEFAULTS = {prefix: '图', align: 'center', bold: false, showUnlabelled: t
   quietBlankWarnings: true, fakeScriptWarnings: true, performanceMode: 'auto', appearanceProfiles: {}, manuscriptLanguages: {}, languageAppearance: {},
   translationEndpoint: 'https://api.openai.com/v1', translationModel: '', translationReasoning:'default',
   statusBar: {blank: true, performance: true, script: true, language: true, wordCount: true},
-  outlineNumbering: 'sequence'};
+  outlineNumbering: 'sequence', outlineFontSize: 'default'};
 
 const APPEARANCE_KEYS = ['chineseFont','latinFont','punctuationSong','bodySize','bodyLineHeight','bodyThemeColor','bodyColor',
   'referenceColor','captionThemeColor','captionColorCustom','paragraphGap','indentSize','captionScale','captionLineHeight','tableSize','tableLineHeight',
@@ -692,6 +692,12 @@ class CaptionSettings extends PluginSettingTab {
       .addDropdown(d=>d.addOptions({auto:'自动（大稿件优先轻量）',normal:'普通',lite:'轻量写作（手动检查）'}).setValue(this.plugin.settings.performanceMode==='large'?'lite':this.plugin.settings.performanceMode).onChange(async value=>{
         await this.plugin.setPerformanceMode(value);
       }));
+    new Setting(el).setName('图表目录字号').setDesc('侧栏「图表目录」面板条目的字号，保存后立即应用到已打开的目录面板。')
+      .addDropdown(d=>d.addOptions({smaller:'更小',default:'标准',large:'大',xlarge:'特大'}).setValue(this.plugin.settings.outlineFontSize||'default').onChange(async value=>{
+        this.plugin.settings.outlineFontSize=value;
+        await this.plugin.saveData(this.plugin.settings);
+        this.plugin.applyOutlineFontSize();
+      }));
     const statusSection=el.createEl('details',{cls:'pcp-settings-section'});
     statusSection.createEl('summary',{text:'状态栏显示'});
     statusSection.createEl('p',{text:'选择状态栏显示哪些指示。Word 字数按导出后的字数口径实时估算（中文字符与标点各计 1、英文/数字连续串计 1；已剔除 Frontmatter、Markdown 语法、引用键、图片路径与公式），实际字数以导出的 Word 为准。'});
@@ -729,10 +735,10 @@ class CaptionSettings extends PluginSettingTab {
       const table = preview.createEl('table');
       for (const row of [['样品 Sample','氦含量'],['A','0.10%']]) { const tr = table.createEl('tr'); for (const value of row) tr.createEl('td', {text:value}); }
       const math = preview.createDiv({cls:'pcp-sample-math'});
-      if (renderMath) { math.append(renderMath('R = {{}^3\\mathrm{He}} / {{}^4\\mathrm{He}}',true)); finishRenderMath?.(); }
+      if (renderMath) { const drawMath=()=>{try{math.append(renderMath('R = {{}^3\\mathrm{He}} / {{}^4\\mathrm{He}}',true));finishRenderMath?.();}catch{math.setText('R = ³He/⁴He');}}; try{loadMathJS?.()?.then?.(drawMath,drawMath)??drawMath();}catch{drawMath();} }
       else math.setText('R = He 同位素比值');
     };
-    const appearanceSave = async () => {drawPreview(); this.plugin.applyAppearance(); await this.plugin.saveData(this.plugin.settings);};
+    const appearanceSave = async () => {try{drawPreview();}catch(e){console.warn('PCP: 外观预览绘制失败（不影响保存）:',e);} this.plugin.applyAppearance(); await this.plugin.saveData(this.plugin.settings);};
     const languageView=this.plugin.markdownView();
     if(languageView?.file) new Setting(el).setName('当前稿件语言').setDesc(languageView.file.basename+'：自动模式优先读取 lang，其次识别正文；手动选择只影响这一篇，并同步导出默认值。')
       .addDropdown(d=>d.addOptions({auto:'自动识别',zh:'中文稿',en:'英文稿'}).setValue(this.editSettings.manuscriptLanguages[languageView.file.path]||'auto').onChange(async value=>{
@@ -873,6 +879,8 @@ class DocumentOutlineView extends ItemView {
   getIcon() {return 'list-tree';}
   onOpen() {
     const root = this.contentEl.createDiv({cls: 'pcp-outline'});
+    this.rootEl = root;
+    root.setAttribute('data-size', this.plugin.settings.outlineFontSize || 'default');
     const header = root.createDiv({cls: 'pcp-outline-tabs'});
     this.tabButtons = {};
     for (const spec of OUTLINE_TABS) {
@@ -1529,6 +1537,13 @@ module.exports = class PaperCaptionPreview extends Plugin {
     }
     workspace.revealLeaf(leaf);
     if(leaf.view instanceof DocumentOutlineView)leaf.view.setTab(tab);
+  }
+  applyOutlineFontSize() {
+    const size=this.settings.outlineFontSize||'default';
+    for(const leaf of this.app.workspace.getLeavesOfType(OUTLINE_VIEW_TYPE)) {
+      const view=leaf.view;
+      if(view instanceof DocumentOutlineView && view.rootEl)view.rootEl.setAttribute('data-size',size);
+    }
   }
   async waitTranslationRetry(seconds, cancelled) {
     for(let i=0;i<seconds;i++){

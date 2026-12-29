@@ -374,3 +374,11 @@
 .pcp-outline-empty { padding: 12px 10px; color: var(--text-faint); font-size: var(--font-ui-smaller); }
 .pcp-outline-badge { flex-shrink: 0; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--background-secondary); color: var(--text-muted); align-self: center; }
 .pcp-outline-mode { font-size: 10px; line-height: 16px; padding: 0 5px; font-family: var(--font-monospace); }
+.pcp-outline[data-size="smaller"] .pcp-outline-caption { font-size: 11px; }
+.pcp-outline[data-size="smaller"] :is(.pcp-outline-ctx, .pcp-outline-line, .pcp-outline-badge, .pcp-outline-tab, .pcp-outline-mode) { font-size: 9px; }
+.pcp-outline[data-size="large"] .pcp-outline-caption { font-size: var(--font-ui-small); }
+.pcp-outline[data-size="large"] :is(.pcp-outline-ctx, .pcp-outline-line, .pcp-outline-badge, .pcp-outline-mode) { font-size: 11px; }
+.pcp-outline[data-size="large"] .pcp-outline-item { padding: 3.5px 8px; }
+.pcp-outline[data-size="xlarge"] .pcp-outline-caption { font-size: var(--font-ui-medium); }
+.pcp-outline[data-size="xlarge"] :is(.pcp-outline-ctx, .pcp-outline-line, .pcp-outline-badge, .pcp-outline-mode) { font-size: 12px; }
+.pcp-outline[data-size="xlarge"] .pcp-outline-item { padding: 4px 8px; line-height: 1.45; }
