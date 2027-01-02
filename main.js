@@ -2867,6 +2867,7 @@ module.exports = class PaperCaptionPreview extends Plugin {
     const image = viewport.createEl('img', {attr: {src, alt}});
     image.style.display = 'block';
     image.style.margin = '0 auto';
+    image.setAttribute('draggable', 'false');
     let zoom = 1;
     const change = value => {
       zoom = Math.min(5, Math.max(0.25, value));
@@ -2891,11 +2892,36 @@ module.exports = class PaperCaptionPreview extends Plugin {
       const rect = viewport.getBoundingClientRect();
       return [rect.left + rect.width / 2, rect.top + rect.height / 2];
     };
+    // Wheel zoom only when the cursor is on the image itself; elsewhere the window keeps native scrolling.
     modal.modalEl.addEventListener('wheel', event => {
+      const rect = image.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) return;
       event.preventDefault();
       event.stopPropagation();
       zoomAt(zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15), event.clientX, event.clientY);
     }, {passive: false});
+    // Hand-style panning: press and drag to move around the zoomed image.
+    let pan = null;
+    viewport.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      pan = {x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop};
+      try { viewport.setPointerCapture(event.pointerId); } catch { /* capture unavailable */ }
+      viewport.classList.add('pcp-image-panning');
+      event.preventDefault();
+    });
+    viewport.addEventListener('pointermove', event => {
+      if (!pan) return;
+      viewport.scrollLeft = pan.left - (event.clientX - pan.x);
+      viewport.scrollTop = pan.top - (event.clientY - pan.y);
+    });
+    const endPan = event => {
+      if (!pan) return;
+      pan = null;
+      viewport.classList.remove('pcp-image-panning');
+      try { viewport.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+    };
+    viewport.addEventListener('pointerup', endPan);
+    viewport.addEventListener('pointercancel', endPan);
     controls.createEl('button', {text: '缩小'}).onclick = () => { const [cx, cy] = viewCenter(); zoomAt(zoom / 1.25, cx, cy); };
     controls.createEl('button', {text: '放大'}).onclick = () => { const [cx, cy] = viewCenter(); zoomAt(zoom * 1.25, cx, cy); };
     controls.createEl('button', {text: '适应窗口'}).onclick = () => { change(1); viewport.scrollLeft = 0; viewport.scrollTop = 0; };

@@ -164,7 +164,9 @@
 .pcp-image-modal { width: min(95vw, 1500px); }
 .pcp-zoom-controls { display: flex; gap: 8px; margin-bottom: 12px; }
 .pcp-image-viewport { overflow: auto; max-height: 80vh; text-align: center; }
-.pcp-image-viewport img { max-width: 100%; max-height: 75vh; object-fit: contain; }
+.pcp-image-viewport img { max-width: 100%; max-height: 75vh; object-fit: contain; cursor: grab; }
+.pcp-image-viewport.pcp-image-panning { cursor: grabbing; user-select: none; }
+.pcp-image-viewport.pcp-image-panning img { cursor: grabbing; }
 
 /* Native images and caption widgets must not reserve anonymous text lines. */
 @media screen {
