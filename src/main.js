@@ -1072,6 +1072,14 @@ module.exports = class PaperCaptionPreview extends Plugin {
       provide: field => EditorView.decorations.from(field)
     });
     this.registerEditorExtension(Prec ? Prec.highest(this.field) : this.field);
+    // External-change scroll anchor: keep the reader's place when the file is rewritten on disk (e.g. by an AI).
+    this.scrollAnchors = new WeakMap();
+    this.anchorCaptureRAFs = new WeakMap();
+    this.restoreRAFs = new WeakMap();
+    this.registerEditorExtension([
+      ...(typeof EditorView.domEventHandlers === 'function' ? [EditorView.domEventHandlers({scroll: (_event, view) => this.captureScrollAnchor(view)})] : []),
+      ...(EditorView.updateListener && typeof EditorView.updateListener.of === 'function' ? [EditorView.updateListener.of(update => this.handleEditorUpdate(update))] : [])
+    ]);
     this.referenceSuggest = new ReferenceSuggest(this.app);
     this.registerEditorSuggest(this.referenceSuggest);
     this.blankStatus = this.addStatusBarItem();
@@ -1867,6 +1875,72 @@ module.exports = class PaperCaptionPreview extends Plugin {
   }
   conflict() { const legacy = this.legacy(); return !!legacy && legacy.paperCaptionCompatibility !== 1; }
   queueRefresh() { globalThis.clearTimeout(this.refreshTimer); this.refreshTimer = globalThis.setTimeout(() => this.refresh(), 200); }
+  captureScrollAnchor(view) {
+    const pending = this.anchorCaptureRAFs || (this.anchorCaptureRAFs = new WeakMap());
+    if (!view || pending.has(view)) return;
+    pending.set(view, requestAnimationFrame(() => {
+      pending.delete(view);
+      try {
+        const scroll = view.scrollDOM, file = view.state.field(editorInfoField, false)?.file;
+        if (!file || scroll.clientHeight <= 0) return;
+        const rect = scroll.getBoundingClientRect();
+        const pos = view.posAtCoords({x: rect.left + 8, y: rect.top + 2}, false);
+        if (pos == null || pos < 0) return;
+        const doc = view.state.doc, line = doc.lineAt(pos);
+        let next = '';
+        for (let n = line.number + 1; n <= Math.min(doc.lines, line.number + 8); n++) {
+          const candidate = doc.line(n).text.trim();
+          if (candidate.length >= 8) { next = candidate.slice(0, 300); break; }
+        }
+        this.scrollAnchors.set(view, {path: file.path, offset: line.from, topText: line.text.slice(0, 300), nextText: next, scrollTop: scroll.scrollTop, docLen: doc.length});
+      } catch { /* best effort */ }
+    }));
+  }
+  restoreScrollAnchor(view, pos) {
+    const pending = this.restoreRAFs || (this.restoreRAFs = new WeakMap());
+    if (pending.has(view)) return;
+    let tries = 0;
+    const step = () => {
+      pending.delete(view);
+      try { view.dispatch({effects: EditorView.scrollIntoView(pos, {y: 'start', yMargin: 0})}); } catch { return; }
+      if (++tries >= 12) return;
+      pending.set(view, requestAnimationFrame(() => {
+        try {
+          const coords = view.coordsAtPos(pos), top = view.scrollDOM.getBoundingClientRect().top;
+          if (!coords || Math.abs(coords.top - top - 4) > 24) step();
+        } catch { /* view gone */ }
+      }));
+    };
+    step();
+  }
+  handleEditorUpdate(update) {
+    if (!update.docChanged) return;
+    const view = update.view;
+    const anchor = (this.scrollAnchors || (this.scrollAnchors = new WeakMap())).get(view);
+    this.captureScrollAnchor(view);
+    if (!anchor) return;
+    try {
+      const file = update.state.field(editorInfoField, false)?.file;
+      if (!file || file.path !== anchor.path) { this.scrollAnchors.delete(view); return; }
+      const mapped = update.changes.mapPos(anchor.offset, -1);
+      const userDriven = update.transactions.some(tr => tr.userEvent && /^(input|delete|undo|redo|select|paste|drop)/.test(tr.userEvent));
+      const collapsed = anchor.offset > 0 && mapped <= 0;
+      if (userDriven && !collapsed) {
+        const doc = update.state.doc, line = doc.lineAt(Math.max(0, Math.min(mapped, doc.length)));
+        this.scrollAnchors.set(view, {...anchor, offset: line.from, topText: line.text.slice(0, 300), docLen: doc.length});
+      } else if (anchor.scrollTop >= 40) {
+        const doc = update.state.doc, text = doc.toString();
+        const expected = Math.max(0, Math.round(anchor.offset / Math.max(1, anchor.docLen) * doc.length) - 4000);
+        let pos = -1;
+        for (const probe of [anchor.topText, anchor.nextText]) {
+          if (!probe || pos >= 0) continue;
+          pos = text.indexOf(probe, expected);
+          if (pos < 0) pos = text.indexOf(probe);
+        }
+        if (pos >= 0) this.restoreScrollAnchor(view, pos);
+      }
+    } catch { /* best effort */ }
+  }
   queueTables() {
     globalThis.clearTimeout(this.tableTimer);
     this.tableTimer = globalThis.setTimeout(() => this.renderTables(), 100);
