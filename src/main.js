@@ -2086,6 +2086,8 @@ module.exports = class PaperCaptionPreview extends Plugin {
     const controls = modal.contentEl.createDiv({cls: 'pcp-zoom-controls'});
     const viewport = modal.contentEl.createDiv({cls: 'pcp-image-viewport'});
     const image = viewport.createEl('img', {attr: {src, alt}});
+    image.style.display = 'block';
+    image.style.margin = '0 auto';
     let zoom = 1;
     const change = value => {
       zoom = Math.min(5, Math.max(0.25, value));
@@ -2093,9 +2095,31 @@ module.exports = class PaperCaptionPreview extends Plugin {
       image.style.width = zoom === 1 ? 'auto' : `${image.naturalWidth * zoom}px`;
       image.style.maxHeight = zoom === 1 ? '75vh' : 'none';
     };
-    controls.createEl('button', {text: '缩小'}).onclick = () => change(zoom / 1.25);
-    controls.createEl('button', {text: '放大'}).onclick = () => change(zoom * 1.25);
-    controls.createEl('button', {text: '适应窗口'}).onclick = () => change(1);
+    // Wheel zoom anchored at the pointer: the content point under the cursor stays under it.
+    const fractions = (rect, cx, cy) => {
+      const fx = rect.width ? Math.min(1, Math.max(0, (cx - rect.left) / rect.width)) : 0.5;
+      const fy = rect.height ? Math.min(1, Math.max(0, (cy - rect.top) / rect.height)) : 0.5;
+      return [fx, fy];
+    };
+    const zoomAt = (value, cx, cy) => {
+      const [fx, fy] = fractions(image.getBoundingClientRect(), cx, cy);
+      change(value);
+      const after = image.getBoundingClientRect();
+      viewport.scrollLeft += (cx - fx * after.width) - after.left;
+      viewport.scrollTop += (cy - fy * after.height) - after.top;
+    };
+    const viewCenter = () => {
+      const rect = viewport.getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    };
+    modal.modalEl.addEventListener('wheel', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      zoomAt(zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15), event.clientX, event.clientY);
+    }, {passive: false});
+    controls.createEl('button', {text: '缩小'}).onclick = () => { const [cx, cy] = viewCenter(); zoomAt(zoom / 1.25, cx, cy); };
+    controls.createEl('button', {text: '放大'}).onclick = () => { const [cx, cy] = viewCenter(); zoomAt(zoom * 1.25, cx, cy); };
+    controls.createEl('button', {text: '适应窗口'}).onclick = () => { change(1); viewport.scrollLeft = 0; viewport.scrollTop = 0; };
     controls.createEl('button', {text: '关闭'}).onclick = () => modal.close();
     modal.open();
   }
